@@ -7,6 +7,8 @@
 (define-constant ERR-CLUB-NOT-REGISTERED (err u106))
 (define-constant ERR-ARTIST-NOT-REGISTERED (err u107))
 (define-constant ERR-SONG-NOT-REGISTERED (err u108))
+(define-constant ERR-INVALID-SPLIT (err u109))
+(define-constant ERR-TOO-MANY-COLLABORATORS (err u110))
 
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant MAX-ROYALTY-RATE u10000)
@@ -75,6 +77,19 @@
   uint
 )
 
+(define-map song-collaborators
+  {song-id: uint, collaborator-index: uint}
+  {
+    artist: principal,
+    split-percentage: uint
+  }
+)
+
+(define-map song-collaborator-count
+  uint
+  uint
+)
+
 (define-public (register-artist (name (string-ascii 50)))
   (let ((caller tx-sender))
     (asserts! (is-none (map-get? artists caller)) ERR-ALREADY-EXISTS)
@@ -126,6 +141,66 @@
   )
 )
 
+(define-public (register-collaborative-song 
+  (title (string-ascii 100)) 
+  (royalty-rate uint)
+  (collaborators (list 5 {artist: principal, split: uint}))
+)
+  (let (
+    (caller tx-sender)
+    (song-id (+ (var-get total-songs) u1))
+    (artist-info (unwrap! (map-get? artists caller) ERR-ARTIST-NOT-REGISTERED))
+    (total-split (fold calculate-total-split collaborators u0))
+  )
+    (asserts! (and (>= royalty-rate MIN-ROYALTY-RATE) (<= royalty-rate MAX-ROYALTY-RATE)) ERR-INVALID-ROYALTY-RATE)
+    (asserts! (is-eq total-split u10000) ERR-INVALID-SPLIT)
+    (asserts! (<= (len collaborators) u5) ERR-TOO-MANY-COLLABORATORS)
+    (asserts! (is-ok (fold verify-collaborator collaborators (ok true))) ERR-ARTIST-NOT-REGISTERED)
+    
+    (map-set songs song-id {
+      title: title,
+      artist: caller,
+      royalty-rate: royalty-rate,
+      created-at: stacks-block-height,
+      play-count: u0,
+      total-earned: u0
+    })
+    
+    (map-set artist-songs {artist: caller, song-index: (get song-count artist-info)} song-id)
+    (map-set artists caller (merge artist-info {song-count: (+ (get song-count artist-info) u1)}))
+    (map-set song-collaborator-count song-id (len collaborators))
+    (fold store-collaborator collaborators {song-id: song-id, index: u0})
+    (var-set total-songs song-id)
+    (ok song-id)
+  )
+)
+
+(define-private (calculate-total-split (collab {artist: principal, split: uint}) (acc uint))
+  (+ acc (get split collab))
+)
+
+(define-private (verify-collaborator (collab {artist: principal, split: uint}) (prev (response bool uint)))
+  (match prev
+    success (if (is-some (map-get? artists (get artist collab)))
+              (ok true)
+              ERR-ARTIST-NOT-REGISTERED)
+    error (err error)
+  )
+)
+
+(define-private (store-collaborator 
+  (collab {artist: principal, split: uint}) 
+  (state {song-id: uint, index: uint})
+)
+  (begin
+    (map-set song-collaborators 
+      {song-id: (get song-id state), collaborator-index: (get index state)}
+      {artist: (get artist collab), split-percentage: (get split collab)}
+    )
+    {song-id: (get song-id state), index: (+ (get index state) u1)}
+  )
+)
+
 (define-public (deposit-funds (amount uint))
   (let ((caller tx-sender))
     (asserts! (> amount u0) ERR-INVALID-AMOUNT)
@@ -144,6 +219,7 @@
     (club-balance (default-to u0 (map-get? club-balances caller)))
     (royalty-amount (/ (* u1000000 (get royalty-rate song-info)) MAX-ROYALTY-RATE))
     (play-id (+ (var-get total-plays) u1))
+    (collab-count (default-to u0 (map-get? song-collaborator-count song-id)))
   )
     (asserts! (>= club-balance royalty-amount) ERR-INSUFFICIENT-BALANCE)
     
@@ -168,18 +244,66 @@
     
     (map-set club-balances caller (- club-balance royalty-amount))
     
-    (let ((artist (get artist song-info)))
-      (let ((artist-info (unwrap! (map-get? artists artist) ERR-ARTIST-NOT-REGISTERED)))
-        (map-set artists artist (merge artist-info {
-          total-earnings: (+ (get total-earnings artist-info) royalty-amount)
-        }))
-        (try! (as-contract (stx-transfer? royalty-amount tx-sender artist)))
+    (if (> collab-count u0)
+      (begin
+        (try! (distribute-royalties-to-collaborators song-id royalty-amount collab-count))
+        (ok play-id)
+      )
+      (let ((artist (get artist song-info)))
+        (let ((artist-info (unwrap! (map-get? artists artist) ERR-ARTIST-NOT-REGISTERED)))
+          (map-set artists artist (merge artist-info {
+            total-earnings: (+ (get total-earnings artist-info) royalty-amount)
+          }))
+          (try! (as-contract (stx-transfer? royalty-amount tx-sender artist)))
+          (var-set total-plays play-id)
+          (var-set contract-balance (- (var-get contract-balance) royalty-amount))
+          (ok play-id)
+        )
       )
     )
-    
-    (var-set total-plays play-id)
-    (var-set contract-balance (- (var-get contract-balance) royalty-amount))
-    (ok play-id)
+  )
+)
+
+(define-private (distribute-royalties-to-collaborators (song-id uint) (total-royalty uint) (collab-count uint))
+  (begin
+    (if (> collab-count u0)
+      (unwrap! (pay-collaborator song-id total-royalty u0) (err u0))
+      true
+    )
+    (if (> collab-count u1)
+      (unwrap! (pay-collaborator song-id total-royalty u1) (err u0))
+      true
+    )
+    (if (> collab-count u2)
+      (unwrap! (pay-collaborator song-id total-royalty u2) (err u0))
+      true
+    )
+    (if (> collab-count u3)
+      (unwrap! (pay-collaborator song-id total-royalty u3) (err u0))
+      true
+    )
+    (if (> collab-count u4)
+      (unwrap! (pay-collaborator song-id total-royalty u4) (err u0))
+      true
+    )
+    (var-set total-plays (+ (var-get total-plays) u1))
+    (var-set contract-balance (- (var-get contract-balance) total-royalty))
+    (ok true)
+  )
+)
+
+(define-private (pay-collaborator (song-id uint) (total-royalty uint) (index uint))
+  (let (
+    (collab-info (unwrap! (map-get? song-collaborators {song-id: song-id, collaborator-index: index}) ERR-NOT-FOUND))
+    (collab-artist (get artist collab-info))
+    (split-pct (get split-percentage collab-info))
+    (payment-amount (/ (* total-royalty split-pct) u10000))
+    (artist-info (unwrap! (map-get? artists collab-artist) ERR-ARTIST-NOT-REGISTERED))
+  )
+    (map-set artists collab-artist (merge artist-info {
+      total-earnings: (+ (get total-earnings artist-info) payment-amount)
+    }))
+    (as-contract (stx-transfer? payment-amount tx-sender collab-artist))
   )
 )
 
@@ -284,4 +408,23 @@
     play-info (ok (get verified play-info))
     (err ERR-NOT-FOUND)
   )
+)
+
+(define-read-only (get-song-collaborators (song-id uint))
+  (let ((collab-count (default-to u0 (map-get? song-collaborator-count song-id))))
+    (ok {
+      count: collab-count,
+      collaborators: (list
+        (map-get? song-collaborators {song-id: song-id, collaborator-index: u0})
+        (map-get? song-collaborators {song-id: song-id, collaborator-index: u1})
+        (map-get? song-collaborators {song-id: song-id, collaborator-index: u2})
+        (map-get? song-collaborators {song-id: song-id, collaborator-index: u3})
+        (map-get? song-collaborators {song-id: song-id, collaborator-index: u4})
+      )
+    })
+  )
+)
+
+(define-read-only (get-collaborator-share (song-id uint) (collaborator-index uint))
+  (map-get? song-collaborators {song-id: song-id, collaborator-index: collaborator-index})
 )
